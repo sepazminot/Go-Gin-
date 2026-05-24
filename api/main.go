@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	_ "github.com/lib/pq"
@@ -53,20 +54,9 @@ type PostFacturaRequest struct {
 	} `json:"detail"`
 }
 
-type UpdateFacturaRequest struct {
-	ID         int32  `json:"id"`
-	NumFactura string `json:"num_factura"`
-	Customer   string `json:"customer"`
-	Employee   string `json:"employee"`
-	Detail     struct {
-		Product  string  `json:"product"`
-		Quantity int32   `json:"quantity"`
-		Price    float32 `json:"price"`
-		Total    float32 `json:"total"`
-	} `json:"detail"`
-}
-
 func main() {
+	gin.SetMode(gin.ReleaseMode)
+
 	connStr := os.Getenv("DATABASE_URL")
 	if connStr == "" {
 		// Fallback para desarrollo local
@@ -78,12 +68,19 @@ func main() {
 	}
 	defer db.Close()
 
+	// ── Pool de conexiones configurado ─────────────────────────────────────────
+	db.SetMaxOpenConns(20)
+	db.SetMaxIdleConns(20)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	db.SetConnMaxIdleTime(5 * time.Minute)
+
 	// Verificar conexión
 	if err = db.Ping(); err != nil {
 		log.Fatal("Error al conectar a la base de datos:", err)
 	}
 
-	r := gin.Default()
+	r := gin.New()
+	r.Use(gin.Recovery())
 
 	// ---------------------- User (CORREGIDO)
 	r.GET("/users/:id", func(c *gin.Context) {
@@ -122,7 +119,7 @@ func main() {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al crear el usuario " + err.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"id": id})
+		c.JSON(http.StatusCreated, gin.H{"id": id, "email": req.Email, "password": req.Password})
 	})
 
 	r.DELETE("/users/:id", func(c *gin.Context) {
@@ -171,7 +168,7 @@ func main() {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"id": id, "message": "Usuario actualizado"})
+		c.JSON(http.StatusOK, gin.H{"id": id, "email": req.Email, "password": req.Password})
 	})
 
 	// ---------------------- Factura (COMPLETO)
@@ -269,24 +266,14 @@ func main() {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
 			return
 		}
-
-		// Verificar si la factura existe primero
-		var exists bool
-		err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM facturas WHERE id = $1)", id).Scan(&exists)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al verificar factura"})
-			return
-		}
-
-		if !exists {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
-			return
-		}
-
 		// Eliminar factura (ON DELETE CASCADE eliminará el detalle automáticamente)
-		_, err = db.Exec("DELETE FROM facturas WHERE id = $1", id)
+		result, err := db.Exec("DELETE FROM facturas WHERE id = $1", id)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al eliminar factura: " + err.Error()})
+			return
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
 			return
 		}
 
@@ -300,25 +287,11 @@ func main() {
 			return
 		}
 
-		var req UpdateFacturaRequest
+		var req PostFacturaRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos: " + err.Error()})
 			return
 		}
-
-		// Verificar si la factura existe
-		var exists bool
-		err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM facturas WHERE id = $1)", id).Scan(&exists)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al verificar factura"})
-			return
-		}
-
-		if !exists {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
-			return
-		}
-
 		// Iniciar transacción
 		tx, err := db.Begin()
 		if err != nil {
@@ -328,7 +301,7 @@ func main() {
 		defer tx.Rollback()
 
 		// Actualizar factura
-		_, err = tx.Exec(`
+		result, err := tx.Exec(`
 			UPDATE facturas 
 			SET num_factura = $2, customer = $3, employee = $4 
 			WHERE id = $1`,
@@ -336,6 +309,10 @@ func main() {
 		)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar factura: " + err.Error()})
+			return
+		}
+		if rows, _ := result.RowsAffected(); rows == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
 			return
 		}
 
