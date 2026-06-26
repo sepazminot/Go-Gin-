@@ -2,25 +2,18 @@ package main
 
 import (
 	"database/sql"
-	"errors"
-	"log"
 	"net/http"
 	"os"
 	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	_ "github.com/lib/pq"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-// Definir estructuras FUERA de main()
+// Estructuras de datos alineadas con los tipos de JavaScript
 type User struct {
 	ID       int32  `json:"id"`
-	Email    string `json:"email"`
-	Password string `json:"password"`
-}
-
-type PostUserRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 }
@@ -30,8 +23,8 @@ type Detalle struct {
 	FacturaID int32   `json:"factura_id"`
 	Product   string  `json:"product"`
 	Quantity  int32   `json:"quantity"`
-	Price     float32 `json:"price"`
-	Total     float32 `json:"total"`
+	Price     float64 `json:"price"` // float64 para igualar la precisión de JS
+	Total     float64 `json:"total"`
 }
 
 type Factura struct {
@@ -42,257 +35,198 @@ type Factura struct {
 	Detail     Detalle `json:"detail"`
 }
 
-type PostFacturaRequest struct {
-	NumFactura string `json:"num_factura"`
-	Customer   string `json:"customer"`
-	Employee   string `json:"employee"`
-	Detail     struct {
-		Product  string  `json:"product"`
-		Quantity int32   `json:"quantity"`
-		Price    float32 `json:"price"`
-		Total    float32 `json:"total"`
-	} `json:"detail"`
-}
-
 func main() {
+	// Configuración de producción para Gin (Desactiva logs por petición e I/O bloqueante)
 	gin.SetMode(gin.ReleaseMode)
+	r := gin.New()
 
-	connStr := os.Getenv("DATABASE_URL")
-	if connStr == "" {
-		// Fallback para desarrollo local
-		connStr = "user=postgres password=1234 dbname=userdb sslmode=disable"
-	}
-	db, err := sql.Open("postgres", connStr)
+	// Conexión a la Base de Datos
+	dbURL := os.Getenv("DATABASE_URL")
+	db, err := sql.Open("pgx", dbURL)
 	if err != nil {
-		log.Fatal(err)
+		panic(err)
 	}
 	defer db.Close()
 
-	// ── Pool de conexiones configurado ─────────────────────────────────────────
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(20)
-	db.SetConnMaxLifetime(5 * time.Minute)
-	db.SetConnMaxIdleTime(5 * time.Minute)
+	// Pool equilibrado exactamente a 20 conexiones (Igual que Express y Phoenix)
+	db.SetMaxOpenConns(20)                  // Límite máximo de conexiones activas (Igual a Express y Phoenix)
+	db.SetMaxIdleConns(20)                  // Mantenerlas abiertas en reposo para evitar crear sockets constantemente
+	db.SetConnMaxIdleTime(5 * time.Minute)  // Sincronizado exactamente con idleTimeoutMillis de Express (300000 ms)
+	db.SetConnMaxLifetime(30 * time.Minute) // Un tiempo de vida largo (ej. 30 min) para mitigar la rotación destructiva bajo estrés
 
-	// Verificar conexión
-	if err = db.Ping(); err != nil {
-		log.Fatal("Error al conectar a la base de datos:", err)
+	// Verificar la salud de la conexión antes de levantar el servidor
+	if err := db.Ping(); err != nil {
+		panic("No se pudo conectar a la base de datos: " + err.Error())
 	}
+	// ==================== USUARIOS ====================
 
-	r := gin.New()
-	r.Use(gin.Recovery())
-
-	// ---------------------- User (CORREGIDO)
+	// GET - Obtener usuario
 	r.GET("/users/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
-			return
-		}
-
+		id, _ := strconv.Atoi(c.Param("id"))
 		var user User
-		err = db.QueryRow("SELECT id, email, password FROM users WHERE id = $1", id).
+
+		err := db.QueryRow("SELECT id, email, password FROM users WHERE id = $1", id).
 			Scan(&user.ID, &user.Email, &user.Password)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
-			} else {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			}
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
+			return
+		} else if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al obtener usuario"})
 			return
 		}
 
 		c.JSON(http.StatusOK, user)
 	})
 
+	// POST - Crear usuario
 	r.POST("/users", func(c *gin.Context) {
-		var req PostUserRequest
+		var req User
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos " + err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
 
-		var id int32
-		err = db.QueryRow("INSERT INTO users (email, password) VALUES ($1, $2) RETURNING id",
-			req.Email, req.Password).Scan(&id)
+		var newUser User
+		err := db.QueryRow("INSERT INTO users (email, password) VALUES ($1, $2) RETURNING id, email, password", req.Email, req.Password).
+			Scan(&newUser.ID, &newUser.Email, &newUser.Password)
+
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al crear el usuario " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al crear usuario"})
 			return
 		}
-		c.JSON(http.StatusCreated, gin.H{"id": id, "email": req.Email, "password": req.Password})
+
+		c.JSON(http.StatusCreated, newUser)
 	})
 
-	r.DELETE("/users/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
+	// PUT - Actualizar usuario (Payload completo directo, igual que Express)
+	r.PUT("/users/:id", func(c *gin.Context) {
+		id, _ := strconv.Atoi(c.Param("id"))
+		var req User
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
+
+		var updatedUser User
+		err := db.QueryRow("UPDATE users SET email = $1, password = $2 WHERE id = $3 RETURNING id, email, password", req.Email, req.Password, id).
+			Scan(&updatedUser.ID, &updatedUser.Email, &updatedUser.Password)
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
+			return
+		} else if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar usuario"})
+			return
+		}
+
+		c.JSON(http.StatusOK, updatedUser)
+	})
+
+	// DELETE - Eliminar usuario
+	r.DELETE("/users/:id", func(c *gin.Context) {
+		id, _ := strconv.Atoi(c.Param("id"))
 
 		result, err := db.Exec("DELETE FROM users WHERE id = $1", id)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al eliminar el usuario " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al eliminar usuario"})
 			return
 		}
 
-		rowsAffected, _ := result.RowsAffected()
-		if rowsAffected == 0 {
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"id": id, "message": "Usuario eliminado"})
+
+		c.JSON(http.StatusOK, gin.H{"message": "Usuario eliminado"})
 	})
 
-	r.PUT("/users/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
-			return
-		}
+	// ==================== FACTURAS (MAESTRO-DETALLE) ====================
 
-		var req PostUserRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos " + err.Error()})
-			return
-		}
-
-		result, err := db.Exec("UPDATE users SET email = $2, password = $3 WHERE id = $1",
-			id, req.Email, req.Password)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar el usuario " + err.Error()})
-			return
-		}
-
-		rowsAffected, _ := result.RowsAffected()
-		if rowsAffected == 0 {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Usuario no encontrado"})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{"id": id, "email": req.Email, "password": req.Password})
-	})
-
-	// ---------------------- Factura (COMPLETO)
+	// GET - Obtener factura con su único detalle
 	r.GET("/facturas/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
-			return
-		}
+		id, _ := strconv.Atoi(c.Param("id"))
+		var f Factura
 
-		var fac Factura
-		var d Detalle
-
-		err = db.QueryRow(`
+		query := `
 			SELECT f.id, f.num_factura, f.customer, f.employee,
-			       d.id, d.factura_id, d.product, d.quantity, d.price, d.total
+			       d.id, d.product, d.quantity, d.price, d.total
 			FROM facturas f
 			INNER JOIN detalles d ON d.factura_id = f.id
-			WHERE f.id = $1`, id).Scan(
-			&fac.ID, &fac.NumFactura, &fac.Customer, &fac.Employee,
-			&d.ID, &d.FacturaID, &d.Product, &d.Quantity, &d.Price, &d.Total,
+			WHERE f.id = $1`
+
+		err := db.QueryRow(query, id).Scan(
+			&f.ID, &f.NumFactura, &f.Customer, &f.Employee,
+			&f.Detail.ID, &f.Detail.Product, &f.Detail.Quantity, &f.Detail.Price, &f.Detail.Total,
 		)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
-			} else {
-				c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al obtener factura: " + err.Error()})
-			}
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
+			return
+		} else if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al obtener factura"})
 			return
 		}
 
-		fac.Detail = d
-		c.JSON(http.StatusOK, fac)
+		f.Detail.FacturaID = f.ID
+		c.JSON(http.StatusOK, f)
 	})
 
+	// POST - Crear Factura y Detalle (Transaccional)
 	r.POST("/facturas", func(c *gin.Context) {
-		var req PostFacturaRequest
+		var req Factura
 		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos: " + err.Error()})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
 
-		// Iniciar transacción
 		tx, err := db.Begin()
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al iniciar transacción"})
 			return
 		}
-		defer tx.Rollback()
+		defer tx.Rollback() // Se ejecuta si ocurre un error antes del Commit
 
-		// Insertar factura
+		// 1. Insertar Maestro
 		var facturaID int32
-		err = tx.QueryRow(`
-			INSERT INTO facturas (num_factura, customer, employee)
-			VALUES ($1, $2, $3) RETURNING id`,
-			req.NumFactura, req.Customer, req.Employee,
-		).Scan(&facturaID)
+		err = tx.QueryRow("INSERT INTO facturas (num_factura, customer, employee) VALUES ($1, $2, $3) RETURNING id",
+			req.NumFactura, req.Customer, req.Employee).Scan(&facturaID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al insertar factura: " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al crear la factura transaccional"})
 			return
 		}
 
-		// Insertar detalle
-		var detalle Detalle
-		err = tx.QueryRow(`
-			INSERT INTO detalles (factura_id, product, quantity, price, total)
-			VALUES ($1, $2, $3, $4, $5)
-			RETURNING id, factura_id, product, quantity, price, total`,
-			facturaID, req.Detail.Product, req.Detail.Quantity, req.Detail.Price, req.Detail.Total,
-		).Scan(&detalle.ID, &detalle.FacturaID, &detalle.Product, &detalle.Quantity, &detalle.Price, &detalle.Total)
+		// 2. Insertar Detalle único
+		var detalleID int32
+		err = tx.QueryRow("INSERT INTO detalles (factura_id, product, quantity, price, total) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+			facturaID, req.Detail.Product, req.Detail.Quantity, req.Detail.Price, req.Detail.Total).Scan(&detalleID)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al insertar detalle: " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al crear la factura transaccional"})
 			return
 		}
 
-		// Commit transacción
 		if err = tx.Commit(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al confirmar transacción"})
 			return
 		}
 
-		factura := Factura{
-			ID:         facturaID,
-			NumFactura: req.NumFactura,
-			Customer:   req.Customer,
-			Employee:   req.Employee,
-			Detail:     detalle,
-		}
-		c.JSON(http.StatusCreated, factura)
+		// Estructurar respuesta idéntica a Express
+		req.ID = facturaID
+		req.Detail.ID = detalleID
+		req.Detail.FacturaID = facturaID
+		c.JSON(http.StatusCreated, req)
 	})
 
-	r.DELETE("/facturas/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
-			return
-		}
-		// Eliminar factura (ON DELETE CASCADE eliminará el detalle automáticamente)
-		result, err := db.Exec("DELETE FROM facturas WHERE id = $1", id)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al eliminar factura: " + err.Error()})
-			return
-		}
-		if rows, _ := result.RowsAffected(); rows == 0 {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"id": id, "message": "Factura eliminada"})
-	})
-
+	// PUT - Actualizar Factura y Detalle (Transaccional)
 	r.PUT("/facturas/:id", func(c *gin.Context) {
-		id, err := strconv.Atoi(c.Param("id"))
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "ID inválido"})
+		id, _ := strconv.Atoi(c.Param("id"))
+		var req Factura
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos"})
 			return
 		}
 
-		var req PostFacturaRequest
-		if err := c.ShouldBindJSON(&req); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Datos inválidos: " + err.Error()})
-			return
-		}
-		// Iniciar transacción
 		tx, err := db.Begin()
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al iniciar transacción"})
@@ -300,56 +234,70 @@ func main() {
 		}
 		defer tx.Rollback()
 
-		// Actualizar factura
-		result, err := tx.Exec(`
-			UPDATE facturas 
-			SET num_factura = $2, customer = $3, employee = $4 
-			WHERE id = $1`,
-			id, req.NumFactura, req.Customer, req.Employee,
-		)
+		// 1. Actualizar Maestro
+		result, err := tx.Exec("UPDATE facturas SET num_factura = $1, customer = $2, employee = $3 WHERE id = $4",
+			req.NumFactura, req.Customer, req.Employee, id)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar factura: " + err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar la factura"})
 			return
 		}
-		if rows, _ := result.RowsAffected(); rows == 0 {
+
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
 			return
 		}
 
-		// Actualizar detalle
-		var detalle Detalle
+		// 2. Actualizar Detalle único (Obteniendo el ID en el mismo viaje usando RETURNING)
+		var detalleID int32
 		err = tx.QueryRow(`
 			UPDATE detalles 
-			SET product = $2, quantity = $3, price = $4, total = $5
-			WHERE factura_id = $1 
-			RETURNING id, factura_id, product, quantity, price, total`,
-			id, req.Detail.Product, req.Detail.Quantity, req.Detail.Price, req.Detail.Total,
-		).Scan(&detalle.ID, &detalle.FacturaID, &detalle.Product, &detalle.Quantity, &detalle.Price, &detalle.Total)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar detalle: " + err.Error()})
+			SET product = $1, quantity = $2, price = $3, total = $4 
+			WHERE factura_id = $5 
+			RETURNING id`,
+			req.Detail.Product, req.Detail.Quantity, req.Detail.Price, req.Detail.Total, id).Scan(&detalleID)
+
+		if err == sql.ErrNoRows {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Detalle no encontrado"})
+			return
+		} else if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al actualizar la factura"})
 			return
 		}
 
-		// Commit transacción
 		if err = tx.Commit(); err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al confirmar transacción"})
 			return
 		}
 
-		factura := Factura{
-			ID:         int32(id),
-			NumFactura: req.NumFactura,
-			Customer:   req.Customer,
-			Employee:   req.Employee,
-			Detail:     detalle,
+		req.ID = int32(id)
+		req.Detail.ID = detalleID
+		req.Detail.FacturaID = int32(id)
+		c.JSON(http.StatusOK, req)
+	})
+
+	// DELETE - Eliminar factura (En cascada por BD)
+	r.DELETE("/facturas/:id", func(c *gin.Context) {
+		id, _ := strconv.Atoi(c.Param("id"))
+
+		result, err := db.Exec("DELETE FROM facturas WHERE id = $1", id)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Error al eliminar la factura"})
+			return
 		}
-		c.JSON(http.StatusOK, factura)
+
+		rows, _ := result.RowsAffected()
+		if rows == 0 {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Factura no encontrada"})
+			return
+		}
+
+		c.JSON(http.StatusOK, gin.H{"message": "Factura eliminada correctamente"})
 	})
 
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3000"
 	}
-	log.Printf("Servidor corriendo en puerto %s", port)
-	r.Run(":" + port)
+	r.Run("0.0.0.0:" + port)
 }
